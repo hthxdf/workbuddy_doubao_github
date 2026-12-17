@@ -1,28 +1,29 @@
-# GACC GitHub 直连工具参考
+# GitHub 私有仓库直连工具参考
 
 ## 凭证机制
 
-- 来源：`~/.workbuddy/mcp.json` → `mcpServers.github.headers.Authorization`（形如 `Bearer github_pat_...`）
-- 脚本读取后剥离 `Bearer ` 前缀，仅在内存中使用，不落盘、不打印。
-- 若需更换 PAT，只改 mcp.json 即可，skill 无需改动。
+- 来源：Windows 凭据管理器中的通用凭据，目标名由脚本顶部 `CRED_TARGET` 指定（默认 `gacc-github-pat`）。
+- 脚本通过 `CredReadW` 读取令牌，仅在内存中使用，不落盘、不打印、不写入任何配置文件。
+- 非 Windows 环境回退读取环境变量 `GITHUB_TOKEN`（不写入文件）。
+- 更换令牌只需更新凭据管理器里的那一条记录，Skill 无需改动。
 
 ## 命令参数
 
-所有命令通用可选参数：
-- `--owner`：仓库所有者，默认 `hthxdf`
-- `--repo`：仓库名，默认 `goodman-ai-control-center`
-- `--authorized WHO`：写命令专用，仅接受 `taoge`
+所有命令通用必填参数：
+- `--owner`：仓库所有者，例如 `<your-github-username>`
+- `--repo`：仓库名，例如 `<control-center-repo>`
+- `--authorized WHO`：写命令专用，值必须与脚本顶部 `AUTHORIZED_USER` 一致
 
 ### 读命令（无需授权）
 
 | 命令 | 参数 | 说明 |
 |------|------|------|
-| `me` | 无 | 返回当前 PAT 的 login / name |
+| `me` | 无 | 返回当前令牌的 login / name |
 | `list-issues` | `--state open\|closed\|all`（默认 open）、`--limit N`（默认 30）、`--since ISO8601` | 按更新时间倒序列出 Issue，返回 number/title/state/updated_at/comments |
 | `get-issue N` | Issue 编号 | 返回正文、标签、评论数 |
 | `list-comments N` | Issue 编号、`--limit N`（默认 100） | 返回评论 id/用户/时间/正文 |
 
-### 写命令（必须 `--authorized taoge`）
+### 写命令（必须 `--authorized <授权人标识>`）
 
 | 命令 | 参数 | 说明 |
 |------|------|------|
@@ -42,10 +43,12 @@ HTTP 错误码 3，参数/闸门错误码 2。
 ## 安全闸门说明
 
 `WRITE_COMMANDS` 集合内的命令在发起任何网络请求之前检查 `--authorized` 参数：
-不等于 `taoge` 时直接输出拒绝信息并退出。此闸门的意义在于把「对外写入需涛哥明确授权」这条规则固化到代码里，而不是依赖 AI 自觉遵守说明文档。
+其值不等于脚本顶部 `AUTHORIZED_USER` 时直接输出拒绝信息并退出。此闸门的意义在于把「对外写入需使用者明确授权」这条规则固化到代码里，而不是依赖 AI 自觉遵守说明文档。
+使用者安装后应把 `AUTHORIZED_USER` 改为自己的标识，并确保写命令传入的值与之完全一致。
 
-## 已验证事实（2026-12-17）
+## 最小权限建议
 
-- 该 PAT 直连 `https://api.github.com` 读取私有仓库 `hthxdf/goodman-ai-control-center` 返回 HTTP 200，可正常列出 Issue。
-- 官方内置 GitHub 连接器（mcp__github__*）读同一仓库返回 `Could not resolve to a Repository`。
-- 官方 GitHub 仓库助手连接器（mcp__github-repo-copilot__*）可读该仓库，但其底层凭证机制对 AI 不可见。
+- 令牌类型：细粒度个人访问令牌（Fine-grained PAT）
+- Repository access：只勾选目标仓库，不选 All repositories
+- Repository permissions：Contents / Issues 按需给只读或读写，Metadata 只读
+- 过期日：设置明确日期，避免永不过期
