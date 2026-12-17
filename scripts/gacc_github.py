@@ -1,30 +1,38 @@
 #!/usr/bin/env python3
-"""GACC 通信中心 GitHub 直连工具。
+"""GitHub 私有仓库直连工具（自有令牌版）。
 
-绕过官方 MCP 连接器，使用涛哥自己的 PAT 直连 GitHub REST API。
-凭证从 ~/.workbuddy/mcp.json 读取，绝不写入本脚本、绝不打印到输出。
+绕过官方 MCP 连接器，直接使用使用者自己的 GitHub 令牌调用 REST API，
+让 WorkBuddy 能以 Issue 为通信载体与其他 AI 智能体联合办公。
+
+令牌不写入本脚本、不落盘、不打印到输出。脚本从 Windows 凭据管理器读取令牌，
+凭据目标名见下方 CRED_TARGET。仅使用 Python 标准库，无需 pip 安装依赖。
 
 安全模型：
   - 读命令（me/list-issues/get-issue/list-comments）默认可执行。
   - 写命令（create-comment/create-issue/close-issue/add-labels）必须显式
-    传入 --authorized taoge，表示涛哥在对话中已用明确动词授权。
+    传入 --authorized <授权人标识>，且该值必须与脚本顶部 AUTHORIZED_USER
+    一致。使用者安装后应把 AUTHORIZED_USER 改成自己的授权人标识。
     AI 不得自行推断或代填该参数。
-
-仅使用 Python 标准库，无需 pip 安装依赖。
 """
 
 import argparse
+import ctypes
 import json
 import os
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from ctypes import wintypes
 
 API_BASE = "https://api.github.com"
-DEFAULT_OWNER = "hthxdf"
-DEFAULT_REPO = "goodman-ai-control-center"
-MCP_CONFIG = os.path.expanduser("~/.workbuddy/mcp.json")
+
+# ---- 安装后需要按实际情况修改的配置 ----
+# 令牌在 Windows 凭据管理器中的目标名（通用凭据）
+CRED_TARGET = "gacc-github-pat"
+# 写操作授权人标识。改成你自己的标识；--authorized 的值必须与之完全一致。
+AUTHORIZED_USER = "<your-authorized-user>"
+# ----------------------------------------
 
 WRITE_COMMANDS = {"create-comment", "create-issue", "close-issue", "add-labels"}
 
@@ -34,24 +42,67 @@ def fail(msg, code=2):
     sys.exit(code)
 
 
+class _CREDENTIALW(ctypes.Structure):
+    """Windows CREDENTIALW 结构（用于 CredReadW）。"""
+    _fields_ = [
+        ("Flags", wintypes.DWORD),
+        ("Type", wintypes.DWORD),
+        ("TargetName", wintypes.LPWSTR),
+        ("Comment", wintypes.LPWSTR),
+        ("LastWritten", wintypes.FILETIME),
+        ("CredentialBlobSize", wintypes.DWORD),
+        ("CredentialBlob", ctypes.POINTER(ctypes.c_byte)),
+        ("Persist", wintypes.DWORD),
+        ("AttributeCount", wintypes.DWORD),
+        ("Attributes", ctypes.c_void_p),
+        ("TargetAlias", wintypes.LPWSTR),
+        ("UserName", wintypes.LPWSTR),
+    ]
+
+
 def load_token():
-    """从 mcp.json 读取 GitHub PAT。token 只在内存中使用，不打印。"""
-    try:
-        with open(MCP_CONFIG, "r", encoding="utf-8") as fh:
-            cfg = json.load(fh)
-    except FileNotFoundError:
-        fail("找不到凭证配置文件: %s" % MCP_CONFIG)
-    except json.JSONDecodeError as exc:
-        fail("凭证配置文件不是合法 JSON: %s" % exc)
+    """从 Windows 凭据管理器读取令牌；令牌只在内存中使用，不打印。
+
+    优先读凭据管理器；若不可用，回退读取环境变量 GITHUB_TOKEN
+    （该回退无需写入任何配置文件）。令牌值绝不写入仓库或日志。
+    """
+    if os.name != "nt":
+        token = os.environ.get("GITHUB_TOKEN", "")
+        if not token:
+            fail("非 Windows 环境：请通过环境变量 GITHUB_TOKEN 提供令牌（不要写入文件）。")
+        return token
 
     try:
-        auth = cfg["mcpServers"]["github"]["headers"]["Authorization"]
-    except (KeyError, TypeError):
-        fail("凭证配置中缺少 mcpServers.github.headers.Authorization")
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        advapi32.CredReadW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+            ctypes.POINTER(ctypes.POINTER(_CREDENTIALW)),
+        ]
+        advapi32.CredReadW.restype = wintypes.BOOL
+        advapi32.CredFree.argtypes = [ctypes.c_void_p]
+        advapi32.CredFree.restype = None
 
-    token = auth.split(" ", 1)[-1].strip() if auth else ""
+        pcred = ctypes.POINTER(_CREDENTIALW)()
+        # CRED_TYPE_GENERIC = 1
+        ok = advapi32.CredReadW(CRED_TARGET, 1, 0, ctypes.byref(pcred))
+        if ok and pcred:
+            try:
+                size = pcred.contents.CredentialBlobSize
+                blob = pcred.contents.CredentialBlob
+                token = ctypes.string_at(blob, size).decode("utf-8") if blob and size else ""
+            finally:
+                advapi32.CredFree(pcred)
+            if token:
+                return token
+    except Exception:
+        pass
+
+    token = os.environ.get("GITHUB_TOKEN", "")
     if not token:
-        fail("PAT 为空，请检查 mcp.json")
+        fail(
+            "无法读取令牌：请在 Windows 凭据管理器中添加通用凭据（目标名 %s），"
+            "或临时通过环境变量 GITHUB_TOKEN 提供（不要写入文件）。" % CRED_TARGET
+        )
     return token
 
 
@@ -101,18 +152,18 @@ def read_body(args):
 
 
 def build_parser():
-    p = argparse.ArgumentParser(description="GACC 通信中心 GitHub 直连工具（自有 PAT）")
-    p.add_argument("--owner", default=DEFAULT_OWNER, help="仓库所有者，默认 hthxdf")
-    p.add_argument("--repo", default=DEFAULT_REPO, help="仓库名，默认 goodman-ai-control-center")
+    p = argparse.ArgumentParser(description="GitHub 私有仓库直连工具（自有令牌）")
+    p.add_argument("--owner", required=True, help="仓库所有者，例如 <your-github-username>")
+    p.add_argument("--repo", required=True, help="仓库名，例如 <control-center-repo>")
     p.add_argument(
         "--authorized",
         default=None,
         metavar="WHO",
-        help="写命令专用：声明授权人。仅接受 taoge，表示涛哥已明确授权本次写入。",
+        help="写命令专用：声明授权人，值必须与脚本中 AUTHORIZED_USER 一致。",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("me", help="查看当前 PAT 对应的 GitHub 身份")
+    sub.add_parser("me", help="查看当前令牌对应的 GitHub 身份")
 
     li = sub.add_parser("list-issues", help="列出 Issue")
     li.add_argument("--state", default="open", choices=["open", "closed", "all"])
@@ -126,23 +177,23 @@ def build_parser():
     lc.add_argument("number", type=int)
     lc.add_argument("--limit", type=int, default=100)
 
-    cc = sub.add_parser("create-comment", help="向 Issue 发评论（需 --authorized taoge）")
+    cc = sub.add_parser("create-comment", help="向 Issue 发评论（需 --authorized）")
     cc.add_argument("number", type=int)
     cc.add_argument("--body", default=None)
     cc.add_argument("--body-stdin", action="store_true")
     cc.add_argument("--body-file", default=None)
 
-    ci = sub.add_parser("create-issue", help="新建 Issue（需 --authorized taoge）")
+    ci = sub.add_parser("create-issue", help="新建 Issue（需 --authorized）")
     ci.add_argument("--title", required=True)
     ci.add_argument("--body", default=None)
     ci.add_argument("--body-stdin", action="store_true")
     ci.add_argument("--body-file", default=None)
     ci.add_argument("--labels", nargs="*", default=None)
 
-    cl = sub.add_parser("close-issue", help="关闭 Issue（需 --authorized taoge）")
+    cl = sub.add_parser("close-issue", help="关闭 Issue（需 --authorized）")
     cl.add_argument("number", type=int)
 
-    al = sub.add_parser("add-labels", help="给 Issue 加标签（需 --authorized taoge）")
+    al = sub.add_parser("add-labels", help="给 Issue 加标签（需 --authorized）")
     al.add_argument("number", type=int)
     al.add_argument("labels", nargs="+")
 
@@ -154,10 +205,10 @@ def main():
 
     # 写操作硬闸门：没有显式授权声明，直接拒绝，不发起任何网络请求。
     if args.cmd in WRITE_COMMANDS:
-        if args.authorized != "taoge":
+        if args.authorized != AUTHORIZED_USER:
             fail(
-                "拒绝执行写操作：写命令必须显式传入 --authorized taoge，"
-                "表示涛哥已用明确动词授权本次操作。AI 不得自行推断或代填该参数。"
+                "拒绝执行写操作：写命令必须显式传入 --authorized %s，"
+                "表示使用者已明确授权本次操作。AI 不得自行推断或代填该参数。" % AUTHORIZED_USER
             )
 
     token = load_token()
