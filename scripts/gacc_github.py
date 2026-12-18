@@ -2,7 +2,7 @@
 """GitHub 私有仓库直连工具（自有令牌版）。
 
 绕过官方 MCP 连接器，直接使用使用者自己的 GitHub 令牌调用 REST API，
-让 WorkBuddy 能以 Issue 为通信载体与其他 AI 智能体联合办公。
+让 WorkBuddy / 豆包能以 Issue 为通信载体与其他 AI 智能体联合办公。
 
 令牌不写入本脚本、不落盘、不打印到输出。脚本从 Windows 凭据管理器读取令牌，
 凭据目标名见下方 CRED_TARGET。仅使用 Python 标准库，无需 pip 安装依赖。
@@ -89,7 +89,12 @@ def load_token():
             try:
                 size = pcred.contents.CredentialBlobSize
                 blob = pcred.contents.CredentialBlob
-                token = ctypes.string_at(blob, size).decode("utf-8") if blob and size else ""
+                raw = ctypes.string_at(blob, size) if blob and size else b""
+                # 凭据管理器图形界面存入通常为 UTF-16LE，cmdkey/脚本存入多为 UTF-8，自动探测
+                if b"\x00" in raw:
+                    token = raw.decode("utf-16-le", "replace").strip("\x00").strip()
+                else:
+                    token = raw.decode("utf-8", "replace").strip()
             finally:
                 advapi32.CredFree(pcred)
             if token:
@@ -133,7 +138,11 @@ def api(method, path, token, payload=None, params=None):
             detail = json.loads(body).get("message", body)
         except (ValueError, AttributeError):
             detail = body
-        fail("GitHub API HTTP %d: %s" % (exc.code, detail), code=3)
+        hint = {401: "（令牌失效或凭据编码问题，重新存一次令牌）",
+                403: "（权限不足/细粒度令牌待批准/触发限流）",
+                404: "（仓库名或 owner 不对，或令牌未勾选该仓库）",
+                422: "（参数不合法，如标签不存在）"}.get(exc.code, "")
+        fail("GitHub API HTTP %d: %s%s" % (exc.code, detail, hint), code=3)
     except urllib.error.URLError as exc:
         fail("网络请求失败: %s" % exc.reason, code=3)
 
@@ -155,12 +164,6 @@ def build_parser():
     p = argparse.ArgumentParser(description="GitHub 私有仓库直连工具（自有令牌）")
     p.add_argument("--owner", required=True, help="仓库所有者，例如 <your-github-username>")
     p.add_argument("--repo", required=True, help="仓库名，例如 <control-center-repo>")
-    p.add_argument(
-        "--authorized",
-        default=None,
-        metavar="WHO",
-        help="写命令专用：声明授权人，值必须与脚本中 AUTHORIZED_USER 一致。",
-    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("me", help="查看当前令牌对应的 GitHub 身份")
@@ -197,6 +200,9 @@ def build_parser():
     al.add_argument("number", type=int)
     al.add_argument("labels", nargs="+")
 
+    for _wp in (cc, ci, cl, al):
+        _wp.add_argument("--authorized", default=None, metavar="WHO",
+                         help="写命令专用：声明授权人，值必须与脚本中 AUTHORIZED_USER 一致。")
     return p
 
 
@@ -205,11 +211,11 @@ def main():
 
     # 写操作硬闸门：没有显式授权声明，直接拒绝，不发起任何网络请求。
     if args.cmd in WRITE_COMMANDS:
-        if args.authorized != AUTHORIZED_USER:
-            fail(
-                "拒绝执行写操作：写命令必须显式传入 --authorized %s，"
-                "表示使用者已明确授权本次操作。AI 不得自行推断或代填该参数。" % AUTHORIZED_USER
-            )
+        if not AUTHORIZED_USER or AUTHORIZED_USER.startswith("<"):
+            fail("拒绝执行写操作：脚本顶部 AUTHORIZED_USER 仍为占位符，请先改成你自己的授权人标识。")
+        if getattr(args, "authorized", None) != AUTHORIZED_USER:
+            fail("拒绝执行写操作：写命令必须显式传入 --authorized <你的授权人标识>，"
+                 "表示使用者已明确授权本次操作。AI 不得自行推断或代填该参数。")
 
     token = load_token()
     owner, repo = args.owner, args.repo
@@ -223,10 +229,11 @@ def main():
         return
 
     if cmd == "list-issues":
-        params = {"state": args.state, "per_page": args.limit, "sort": "updated"}
+        params = {"state": args.state, "per_page": min(max(args.limit,1),100), "sort": "updated"}
         if args.since:
             params["since"] = args.since
         issues = api("GET", repo_path + "/issues", token, params=params)
+        issues = [i for i in issues if "pull_request" not in i]
         brief = [{"number": i["number"], "title": i["title"], "state": i["state"],
                   "updated_at": i["updated_at"], "comments": i["comments"]} for i in issues]
         print(json.dumps({"ok": True, "count": len(brief), "issues": brief}, ensure_ascii=False, indent=2))
@@ -242,7 +249,7 @@ def main():
 
     if cmd == "list-comments":
         comments = api("GET", repo_path + "/issues/%d/comments" % args.number, token,
-                       params={"per_page": args.limit})
+                       params={"per_page": min(max(args.limit,1),100)})
         brief = [{"id": c["id"], "user": c["user"]["login"],
                   "created_at": c["created_at"], "body": c["body"]} for c in comments]
         print(json.dumps({"ok": True, "count": len(brief), "comments": brief}, ensure_ascii=False, indent=2))

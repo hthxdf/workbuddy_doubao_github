@@ -1,60 +1,73 @@
-# github-private-issue-bridge
+# workbuddy_doubao_github（Skill 名：gacc-github）
 
-让 WorkBuddy 通过自有令牌直连 GitHub 私有仓库，以 Issue 为通信载体，与其他 AI 智能体（如 Codex）联合办公的 Skill。
+让 WorkBuddy 和豆包通过自有令牌直连 GitHub 私有仓库，以 Issue 为通信载体，与其他 AI 智能体联合办公。
+
+命名说明：仓库名是 `workbuddy_doubao_github`；Skill 的 `name` 字段是 `gacc-github`；安装时文件夹建议也叫 `gacc-github`，与 `name` 一致。文件夹名是否必须与 `name` 完全一致，各客户端规则未经逐一实测，如装完不识别，先检查这一点。
 
 ## 这是什么
 
-WorkBuddy 官方的 GitHub 连接器读不到私有仓库（常见报错 `Could not resolve to a Repository` 或 404）。本 Skill 绕开官方连接器，用使用者自己的 GitHub 令牌直接调用 REST API，让 WorkBuddy 能读写私有仓库的 Issue 与评论。多个 AI 智能体可以在同一个私有仓库里把 Issue 当作共享的任务看板和消息通道，实现分工、回执与进度同步。
+WorkBuddy / 豆包的官方 GitHub 连接器读不到私有仓库（常见 404）。本 Skill 绕开连接器，用你自己的 GitHub 令牌直接调用 REST API，读写私有仓库的 Issue 与评论。多个 AI 可以在同一个私有仓库里把 Issue 当共享任务看板：领活、回执、同步状态。
 
 令牌不写入脚本、不落盘、不打印。脚本从 Windows 凭据管理器读取令牌。
 
-## 给谁用
+## 前置条件
 
-- 需要在 GitHub 私有仓库里用 Issue 与其他 AI 智能体协作的人
-- 官方 GitHub 连接器无法覆盖私有仓库、需要自有令牌直连的场景
-- 希望把「对外写入必须经过明确授权」固化到工具代码里的人
+- Windows（凭据管理器路径）；非 Windows 只能用环境变量 `GITHUB_TOKEN` 回退（见安全说明）。
+- Python 3.9+，仅标准库，无需 pip。Windows 上 `python` 不可用时试 `py` 启动器。
+- 一个 GitHub 账号。
 
-## 能力
+## 第 0 步：建私有通信仓（已有可跳过）
 
-- 列出、读取私有仓库的 Issue 与评论
-- 向 Issue 发评论、新建 Issue、关闭 Issue、追加标签
-- 通过 `--owner` / `--repo` 参数指向任意令牌有权限的仓库（两者均为必填）
+1. 打开 https://github.com/new
+2. Repository name 填你的通信仓名（下文 `<control-center-repo>` 换成它）。
+3. Choose visibility 选 **Private**。
+4. 不勾 README/.gitignore/license，点 Create repository。
+5. 空仓也能验证（见文末验证），不必先建 Issue。
 
-## 安装与最小权限配置
+## 第 1 步：下载并安装 Skill
 
-### 1. 生成细粒度令牌
+1. 本仓库页面点 Code → Download ZIP，解压；或 `git clone` 本仓库。
+2. 把整个文件夹改名为 `gacc-github`，放到对应客户端的 skills 目录：
+- WorkBuddy：`~/.workbuddy/skills/gacc-github/`（即 `C:\Users\<你的用户名>\.workbuddy\skills\gacc-github\`）
+- 豆包：豆包本地客户端的 skills 目录（以你客户端设置/文档为准，建议 `~/.doubao/skills/gacc-github/`，此路径未经实测，装完不识别先查客户端的 skill 目录设置）。
+3. 重启或刷新客户端，确认 skill 列表里出现 `gacc-github`。
 
-在 GitHub → Settings → Developer settings → Fine-grained personal access tokens 新建令牌，按最小权限原则配置：
+下文 `<skill安装目录>` 就是上面放好的 `gacc-github` 文件夹路径，命令里换成你的实际路径。
 
-- **Repository access**：只勾选目标仓库，不要选「All repositories」
-- **Repository permissions**：
-  - Contents：按需要选 Read-only 或 Read and write（要推送文件才需要写）
-  - Issues：按需要选 Read-only 或 Read and write（要发评论/建 Issue 才需要写）
-  - Metadata：Read-only（GitHub 强制）
-- **Expiration**：设置一个明确的过期日，不要用永不过期
+## 第 2 步：生成细粒度令牌（逐步）
 
-### 2. 把令牌存入 Windows 凭据管理器
+1. GitHub 右上角头像 → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token。
+2. Token name：随便起，如 `gacc-github`。
+3. Resource owner：选你自己。
+4. Expiration：选 30 天（到期前轮换，不要永不过期）。
+5. Repository access：选 **Only select repositories**，只勾你的通信仓，不要选 All repositories。
+6. Repository permissions：
+- **Issues：Read and write**（只读不写可选 Read-only）
+- **Metadata：Read-only**（GitHub 强制）
+- **Contents：不必开**。本脚本只调用 issues 端点，不读不写仓库文件；勾了只会扩大权限。以后真要推文件，再单独改。
+7. 点 Generate token。**令牌只显示一次**，当场复制，直接进下一步存入凭据管理器。绝不贴进任何聊天、文档或脚本。
 
-打开「凭据管理器」→「Windows 凭据」→「添加通用凭据」，按如下填写：
+## 第 3 步：把令牌存入 Windows 凭据管理器
 
-- 目标名：`gacc-github-pat`（与脚本顶部 `CRED_TARGET` 一致；改了凭据目标名就要同步改脚本）
-- 用户名：任意标识，例如 `github`
-- 密码：粘贴上一步生成的令牌
+打开「凭据管理器」→「Windows 凭据」→「添加通用凭据」，三栏这样填：
 
-令牌只存在系统凭据管理器里，不写进任何文件。非 Windows 环境可用环境变量 `GITHUB_TOKEN` 临时提供。
+- Internet 地址或网络地址（目标名）：`gacc-github-pat`（就填这个字面量，不要填占位符；它必须与脚本顶部 `CRED_TARGET` 一致，想改名两处同步改）
+- 用户名：任意标识，例如 `github`；豆包用户建议填 `doubao` 方便区分
+- 密码：粘贴上一步的令牌
 
-### 3. 配置脚本顶部常量
+编码说明：凭据管理器图形界面存入的密码通常是 UTF-16LE，脚本已自动探测 UTF-16LE/UTF-8 并去除空字符；若仍报 401，删掉这条凭据重新存一次。
 
-编辑 `scripts/gacc_github.py` 顶部：
+## 第 4 步：配置授权人标识
 
-- `AUTHORIZED_USER`：改成你自己的授权人标识。写命令的 `--authorized` 值必须与之一致。
+编辑 `scripts/gacc_github.py` 顶部，把 `AUTHORIZED_USER` 从占位符改成你自己的标识（任意字符串，如你的名字拼音）。不改的话写命令会被直接拒绝——这是故意的安全闸门。写命令的 `--authorized` 值必须与它完全一致；报错不会回显期望值。
 
-## 安全设计
+## 豆包用户专节
 
-把「对外写入必须经使用者明确授权」固化进代码，而非只写在文档里：
-
-- 读命令（`me` / `list-issues` / `get-issue` / `list-comments`）默认可执行
-- 写命令（`create-comment` / `create-issue` / `close-issue` / `add-labels`）必须显式带 `--authorized <你的授权人标识>`，否则在发起任何网络请求前就直接拒绝
+- 安装目录：见第 1 步豆包行（路径未经实测，以客户端设置为准）。
+- 令牌：与 WorkBuddy 相同，存 Windows 凭据管理器，目标名 `gacc-github-pat`，用户名建议 `doubao`。豆包与 WorkBuddy 在同一台电脑共用时可用同一目标名；想隔离就改目标名并同步改脚本 `CRED_TARGET`，且每人/每 AI 用各自的令牌，不要复用他人的令牌。
+- 改完凭据或环境变量后，重启豆包客户端再测。
+- 豆包云电脑没有系统凭据管理器，本方案在云电脑上不可用，只能在本地客户端跑；本地电脑关机/客户端退出时任务不跑，这是已知限制。
+- 与 WorkBuddy 的差异：接入原理相同（自有 PAT + REST API），差异只在 skill 安装目录和客户端触发方式；通信协议（署名头/回执）两边一致。
 
 ## 用法
 
@@ -62,42 +75,66 @@ WorkBuddy 官方的 GitHub 连接器读不到私有仓库（常见报错 `Could 
 python <skill安装目录>/scripts/gacc_github.py --owner <your-github-username> --repo <control-center-repo> <命令> [参数]
 ```
 
-示例：
-
 ```bash
-# 读
-python ... --owner <your-github-username> --repo <control-center-repo> me
-python ... --owner <your-github-username> --repo <control-center-repo> list-issues --state open --limit 30
-python ... --owner <your-github-username> --repo <control-center-repo> get-issue 1
-python ... --owner <your-github-username> --repo <control-center-repo> list-comments 1
+# 读（直接做）
+python... --owner <your-github-username> --repo <control-center-repo> me
+python... --owner <your-github-username> --repo <control-center-repo> list-issues --state open --limit 30
+python... --owner <your-github-username> --repo <control-center-repo> get-issue 1
+python... --owner <your-github-username> --repo <control-center-repo> list-comments 1
 
-# 写（须明确授权）
-python ... --owner <your-github-username> --repo <control-center-repo> create-comment 1 --body-file reply.md --authorized <your-authorized-user>
-python ... --owner <your-github-username> --repo <control-center-repo> create-issue --title "标题" --body-file body.md --authorized <your-authorized-user>
+# 写（须明确授权，--authorized 放在子命令之后）
+python... --owner <your-github-username> --repo <control-center-repo> create-comment 1 --body-file reply.md --authorized <your-authorized-user>
+python... --owner <your-github-username> --repo <control-center-repo> create-issue --title "标题" --body-file body.md --authorized <your-authorized-user>
+python... --owner <your-github-username> --repo <control-center-repo> close-issue 1 --authorized <your-authorized-user>
+python... --owner <your-github-username> --repo <control-center-repo> add-labels 1 标签名 --authorized <your-authorized-user>
 ```
 
-## 装完怎么验证
+`--body-file` 的相对路径以当前工作目录为基准；`add-labels` 的标签必须已在仓库中存在。
 
-用读命令回读一个已知的 Issue，并把它返回的标题逐字与 GitHub 网页端比对，一致即为安装成功。
+## 装完怎么验证（开箱即用）
 
-1. 在 GitHub 网页打开目标仓库的某个已知 Issue，记下它的标题原文。
-2. 运行：
+先跑 `me`，不用准备任何 Issue：
 
 ```bash
-python <skill安装目录>/scripts/gacc_github.py --owner <your-github-username> --repo <control-center-repo> get-issue <已知Issue编号>
+python <skill安装目录>/scripts/gacc_github.py --owner <your-github-username> --repo <control-center-repo> me
 ```
 
-3. 返回 JSON 里的 `title` 字段应与网页端标题逐字一致。若一致，说明令牌、权限、`--owner` / `--repo` 均配置正确。
-4. 意外情况返回的是 JSON，含 `"ok": false` 与 `error` 字段，按错误信息排查即可。
+返回 JSON 含 `"ok": true` 和你的 `login`，说明令牌通了。再跑 `list-issues`：空仓返回 `"count": 0` 也算通。
 
-完整参数见 `references/api_guide.md`，触发规则见 `SKILL.md`。
+## 通信协议示例（AI 联合办公）
+
+回执评论建议带署名头，一事一帖：
+
+```
+
+正文……
+```
+
+## 排坑对照
+
+- 401：令牌失效、过期，或凭据编码问题——重新生成令牌并重存凭据。
+- 403：权限不足（Issues 没给写）、细粒度令牌待组织批准，或触发限流。
+- 404：owner/仓库名写错，或令牌的 Repository access 没勾这个仓（私有仓无权限也返回 404）。
+- 422：参数不合法，如 `add-labels` 的标签不存在。
+- 写命令被拒绝：`AUTHORIZED_USER` 还是占位符，或 `--authorized` 值不一致。
+
+## 安全说明
+
+- 读默认可做；写必须显式 `--authorized`，且使用者在对话中明确授权，AI 不得代填。
+- 环境变量 `GITHUB_TOKEN` 只是非 Windows 回退：不要写进脚本/配置文件/聊天，命令行直写会进历史记录，优先用凭据管理器。
+- 令牌轮换：到期前按第 2 步生成新令牌，更新凭据管理器那一条即可；不用了在 GitHub 令牌页 Revoke 并删除凭据。
+- 卸载：删除 skills 目录下的 `gacc-github` 文件夹、删除凭据、吊销令牌。
 
 ## 目录结构
 
 ```
 gacc-github/
-├── SKILL.md                    # 技能定义与触发规则
-├── README.md                   # 本文件
-├── scripts/gacc_github.py      # 直连 REST API 的命令行工具
-└── references/api_guide.md     # 参数与机制参考
+├── SKILL.md # 技能定义与触发规则
+├── README.md # 本文件
+├── LICENSE # MIT
+├── gacc-github.py # 单文件版（与 scripts 版功能一致，二选一，勿混用）
+├── scripts/gacc_github.py # 直连 REST API 的命令行工具
+└── references/api_guide.md # 参数与机制参考
 ```
+
+完整参数见 `references/api_guide.md`，触发规则见 `SKILL.md`。
